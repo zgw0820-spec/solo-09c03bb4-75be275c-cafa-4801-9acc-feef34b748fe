@@ -5,13 +5,17 @@
 的 ELF**(经 `/proc/<pid>/exe`,同路径换版后仍取旧版),按采样映射把运行时地址换算成
 ELF 虚拟地址,再用 `addr2line` 逐个解析函数与源码行;无法解析的地址单独标明原因。
 
+**每个采样只保留一个 `addr2line` 进程**:采样随附的地址与之后按采样号复查共用它,
+后续新地址也沿用,不重启进程;同一采样的并发请求在进程内串行、各取各的结果;
+换样后新采样立即生效,旧采样的在途请求继续用旧 ELF,最后一笔结束后回收旧进程与文件。
+
 只处理**带调试信息的 PIE 主程序**(ET_DYN 且有 `.debug_info`),其余形态采样即失败。
 
 ## 快速开始
 
 ```bash
 docker compose up -d --build     # patrol(v1) + api(8080->8000)
-bash examples/demo.sh            # 完整演示: 采样/换版/退出复查/只留最近采样
+bash examples/demo.sh            # 完整演示: 采样/同号复用/并发/换样交错/换版/退出复查
 ```
 
 无 docker 的环境可跑宿主机端到端自测(见下文"自测")。
@@ -40,6 +44,7 @@ bash examples/demo.sh            # 完整演示: 采样/换版/退出复查/只�
   `/proc/sys/kernel/random/boot_id`(可选,建议带上)。两者构成进程启动标识,
   防止 PID 复用采错进程。巡检程序启动时会打印可直接使用的 `IDENTITY {...}` 行。
 - `addresses`:十六进制字符串或整数,单次上限 `MAX_ADDRESSES`(默认 200000)。
+- 每个请求(每批)的解析时限 `RESOLVE_TIMEOUT_S`(默认 120 秒),排队等候也计入。
 
 真实响应(发布目录已是 v2,进程仍跑 v1;注意 `exe_path` 带 `(deleted)`):
 
@@ -73,6 +78,8 @@ bash examples/demo.sh            # 完整演示: 采样/换版/退出复查/只�
 | 422 | `not_pie` / `no_debug_info` | 主程序非 PIE / 无调试信息,不支持 |
 | 422 | `bad_address` / `too_many_addresses` | 请求参数非法 |
 | 404 | `sample_not_found` | 采样号已退役(只保留最近一次成功采样) |
+| 504 | `queue_timeout` / `symbolize_timeout` | 本批排队或解析超出 120 秒时限(只结束本批) |
+| 500 | `addr2line_exited` | `addr2line` 在解析中退出(只该批报错,其他请求按原规则解析) |
 
 ## 需求与实现对应
 
@@ -81,13 +88,21 @@ bash examples/demo.sh            # 完整演示: 采样/换版/退出复查/只�
 | 采样主程序映射与实际运行的 ELF | `api/app/procfs.py`:读 `/proc/<pid>/maps`;经 `/proc/<pid>/exe` 复制 ELF(换版后仍取旧 inode) |
 | 只处理带调试信息的 PIE 主程序 | `api/app/elfutil.py:inspect_elf`:校验 `ET_DYN` + `.debug_info`,否则 422 |
 | 按采样映射换算地址 | `api/app/elfutil.py:addr_to_vaddr`:映射→文件偏移→PT_LOAD→ELF 虚拟地址 |
-| 逐个返回函数和源码行 | `api/app/symbolize.py`:批量 `addr2line -f -C`(stdin 传址,不受 ARG_MAX 限制) |
+| 逐个返回函数和源码行 | `api/app/symbolize.py`:常驻 `addr2line -a -f -C`(stdin 传址,不受 ARG_MAX 限制) |
 | 无法解析的地址单独标明 | `unresolved[]`:`not_in_main_program_mappings`(如 libc/堆栈)、`no_debug_line` |
 | 同路径换版仍按运行版本解析 | 采样自 `/proc/<pid>/exe` 的旧 inode;自测 T1 验证 |
 | 身份不符/未取齐便退出 → 采样失败 | `service.take_sample`:采样前后两次核验 (boot_id, start_time);失败清理半成品,不动现有采样 |
 | 凭采样号在进程退出后复查 | `POST /v1/samples/{id}/resolve` 只依赖落盘材料;自测 T8 |
 | 只留最近一次成功采样 | `store.SampleStore`:新采样安装即退役旧采样并清理;自测 T11 |
 | 换样时已开始的解析继续用原采样 | 采样对象引用计数,退役采样待引用归零才删除;自测 T12 |
+| 每个采样最多一个 addr2line | `symbolize.SampleSymbolizer` 挂在采样对象上,首次解析启动后一直复用;自测 T1/T1b/T12 |
+| 随附地址与按号复查共用进程 | 同一采样对象上的 `symbolize()` 串行复用;自测 T1b |
+| 同号并发各取各的结果 | 进程内加锁串行,按 `-a` 回显地址校验并切分本批输出,顺序与请求一致;自测 T12b |
+| 等候与解析合计 120s 时限 | `resolve_addresses` 起算 deadline,排队(加锁等待)与实际解析共用;超时只结束本批 |
+| 排队超时只结束本批 | `QueueTimeout`(504 `queue_timeout`),不触碰正在解析的批次和进程 |
+| 进程中途退出/解析到期只该批报错 | 非阻塞读写 + 截止时间,发现退出即丢弃进程、返回 500 `addr2line_exited`;后续请求按需重启 |
+| 换样后新采样无需等旧采样 | 退役采样的回收(关进程、删目录)在后台线程做;自测 T12 |
+| 最后一笔结束后回收旧进程与文件 | 引用归零后后台关 addr2line 并删采样目录;自测 T12 |
 | Docker Compose 启动 | `docker-compose.yml`(patrol + api,共享 PID 命名空间) |
 | 两版巡检程序 | `patrol/src/patrol_v1.c` / `patrol_v2.c`(v2 新增函数并错开行号) |
 | API 示例 | `examples/demo.sh` |
@@ -102,13 +117,15 @@ api/            FastAPI 服务(Dockerfile + app/{main,procfs,elfutil,store,symbo
 patrol/         两版巡检程序(Dockerfile 多阶段构建 v1/v2,entrypoint + 换版脚本)
 examples/demo.sh    compose 部署下的完整 API 示例
 tests/selftest.sh   宿主机端到端自测(不依赖 docker)
+tests/symbolize_selftest.sh  单个 addr2line 进程的行为自测(复用/并发/超时/进程退出)
 docker-compose.yml
 ```
 
 ## 自测
 
 ```bash
-PYTHON=/path/to/python bash tests/selftest.sh   # 需 gcc/addr2line/curl/jq 及 fastapi、uvicorn、pyelftools
+PYTHON=/path/to/python bash tests/selftest.sh           # 端到端, 需 gcc/addr2line/curl/jq 及 fastapi、uvicorn、pyelftools
+PYTHON=/path/to/python bash tests/symbolize_selftest.sh # 只测 addr2line 常驻进程行为, 几秒钟
 ```
 
 覆盖:构建检查;换版后 `/proc/<pid>/exe` 指向旧 inode;换版后采样仍解析到 v1 源文件与
@@ -116,6 +133,14 @@ v1 行号(且不会落进 v2 行号区间);libc/非法地址单独标明;身份�
 无调试信息 422;非法地址 422;进程退出后凭采样号复查;退出后再采样 404;v2 进程解析到
 v2 源码与 v2 行号;旧采样号退役且目录清理;换样并发时进行中的 30 万地址大解析继续用
 原采样完成;API 重启后采样仍可复查。
+
+本轮新增(addr2line 常驻进程):T1 校验采样只起一个进程;T1b 同号复查与新地址沿用该
+进程;T12 换样时新采样在旧解析未完即返回、期间 addr2line 不超过采样数、旧批次最后一笔
+结束后旧进程被回收;T12b 同号三批并发结果条数与顺序各自正确、仍是一个进程。
+`tests/symbolize_selftest.sh` 另覆盖:排队超时只结束本批(正在解析的批次照常完成、进程
+不重启)、解析中 SIGKILL 只让该批报错且后续请求重启进程。另以真实 uvicorn 实例手工验证
+过:采样端点单次 6~10ms;新旧采样交错时旧批次仍在解析、新采样照常返回,进程数在旧批次
+收尾后回到 1;API 收到 SIGTERM 后不残留 addr2line。
 
 ### 实测结果(本机,Linux x86-64,gcc 12 + Python 3.11)
 
@@ -134,11 +159,27 @@ v2 源码与 v2 行号;旧采样号退役且目录清理;换样并发时进行�
   PASS check_disk 行号 27 落在 v2 范围[26,32]
   PASS v2 新增函数 check_network 已解析
 == T12 换样并发: 进行中的解析继续用原采样 ==
+  PASS 后台解析已持有原采样的 addr2line(4651)
+  PASS 新采样无需等旧采样解析完成(176ms)
+  PASS 每个采样最多一个 addr2line(换样交错时最多两个)
   PASS 后台大解析完成返回 200(继续用原采样)
+  PASS 旧采样最后一笔结束后回收其 addr2line
   PASS S2 目录已在引用归零后清理
+== T12b 同号并发各自取结果 ==
+  PASS 并发 3 批均返回 200 / 结果数 5、1、9 各自正确 / 并发后仍是同一 addr2line 进程
 == T13 API 重启后凭采样号复查 ==
   PASS 重启后 current 仍为 S3 / 重启后解析结果正确
 == 自测汇总 ==  全部通过
+```
+
+`tests/symbolize_selftest.sh`(全部通过):
+
+```
+PASS 跨批复用同一 addr2line 进程
+PASS 并发批次各取各的结果且顺序不变
+PASS 排队超时只结束排队的这一批 / 正在解析的批次照常完成 / 排队超时后进程未被重启
+PASS 解析中进程退出 -> 该批报错 / 之后的请求重新启动 addr2line 并正常解析
+ALL OK
 ```
 
 `docker-compose.yml` 通过 YAML 与关键字段校验;patrol 的 gcc 构建命令与 api 的
@@ -146,13 +187,17 @@ uvicorn 启动命令同 Dockerfile 中完全一致,已在宿主机等效验证�
 
 ## 限制与未完成项
 
-- 本机无 docker,**compose 未实际启动验证**;已做静态校验,且镜像内的编译/启动命令
-  均在宿主机等效跑通。`pid: service:patrol` 下 patrol 容器重启后需
-  `docker compose restart api` 重新挂载 PID 命名空间(`examples/demo.sh` 第 8 步已含)。
+- 本机无 docker,**compose 未实际启动验证**;已做 YAML/关键字段静态校验,且镜像内的
+  编译/启动命令均在宿主机等效跑通。`pid: service:patrol` 下 patrol 容器重启后需
+  `docker compose restart api` 重新挂载 PID 命名空间(`examples/demo.sh` 第 9 步已含)。
 - 只认内嵌 `.debug_info`;分离调试信息(`.gnu_debuglink` 外部 dbg 文件、debuginfod)
   未支持,按 `no_debug_info` 拒绝。
 - 只解析主程序地址;共享库地址标 `not_in_main_program_mappings`,不做库级符号化。
 - `addr2line` 未加 `-i`,内联函数只报最外层位置。
+- 超时按"每批"计:排队中的批次到达 120s 即单独报 504,不会取消正在占用进程的那一批;
+  正在占用的批次自己按 120s 到期(504)时进程被丢弃,后续请求重启。排队超时由带超时
+  的加锁等待实现,实测时限 0.5s/1.5s 时分别在 0.51s/1.50s 返回,不等到占用批次结束。
+- 每个采样一个常驻进程,换样交错的最短时间内会短暂并存两个(旧采样在途 + 新采样)。
 - 采样"取材料"窗口内进程退出的竞态靠事后复核身份发现,无法完全消除(内核不提供
   事务化采样);复核失败即报错并丢弃材料。
 - 单实例设计:采样存于本地卷,多副本部署不共享"当前采样";uvicorn 需单 worker。

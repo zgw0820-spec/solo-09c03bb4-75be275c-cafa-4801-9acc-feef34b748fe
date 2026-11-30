@@ -9,10 +9,12 @@ Linux 诊断 API。
   GET  /healthz                     健康检查。
 
 只保留最近一次成功采样; 换样时已经开始的解析继续使用原采样。
+每个采样常驻一个 addr2line 进程, 随附地址与按号复查共用。
 """
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -30,7 +32,15 @@ MAX_ADDRESSES = int(os.environ.get("MAX_ADDRESSES", "200000"))
 
 store = SampleStore(SAMPLES_DIR)
 
-app = FastAPI(title="linux-diagnostic-api", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    yield
+    # 优雅退出: 结束采样常驻的 addr2line 进程(采样材料保留)。
+    store.close()
+
+
+app = FastAPI(title="linux-diagnostic-api", version="1.0.0", lifespan=lifespan)
 
 
 class CreateSampleRequest(BaseModel):
@@ -72,9 +82,10 @@ async def unsupported_elf_handler(_: Request, exc: UnsupportedElfError) -> JSONR
 
 @app.exception_handler(SymbolizeError)
 async def symbolize_error_handler(_: Request, exc: SymbolizeError) -> JSONResponse:
+    # 排队/解析超时只结束本批(504); 进程中途退出等为 500。其他请求不受影响。
     return JSONResponse(
-        status_code=500,
-        content={"detail": {"reason": "symbolize_failed", "message": str(exc)}},
+        status_code=exc.status,
+        content={"detail": {"reason": exc.reason, "message": str(exc)}},
     )
 
 

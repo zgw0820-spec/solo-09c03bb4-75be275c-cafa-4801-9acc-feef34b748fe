@@ -8,13 +8,18 @@
 from __future__ import annotations
 
 import json
+import logging
+import queue
 import shutil
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .elfutil import LoadSegment
 from .procfs import Mapping
+from .symbolize import SampleSymbolizer
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -31,10 +36,21 @@ class Sample:
     loads: list[LoadSegment]
     refs: int = 0       # 进行中的解析(及创建者)持有的引用数
     retired: bool = False
+    symbolizer: SampleSymbolizer | None = field(default=None, repr=False)
+    _symbolizer_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @property
     def elf_path(self) -> Path:
         return self.directory / "elf"
+
+    def get_symbolizer(self) -> SampleSymbolizer:
+        """本采样唯一的 addr2line 进程; 首次真正需要解析时启动, 之后一直复用。"""
+        with self._symbolizer_lock:
+            if self.symbolizer is None:
+                self.symbolizer = SampleSymbolizer(self.elf_path)
+            return self.symbolizer
 
     def meta(self) -> dict:
         return {
@@ -90,6 +106,10 @@ class SampleStore:
         self._root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._current: Sample | None = None
+        # 退役采样的回收(结束 addr2line、删材料)在后台做, 不拖慢新采样与复查请求。
+        self._reap_queue: queue.Queue[Sample] = queue.Queue()
+        self._reaper = threading.Thread(target=self._reap_loop, name="sample-reaper", daemon=True)
+        self._reaper.start()
         self._restore_latest()
 
     def _restore_latest(self) -> None:
@@ -117,16 +137,19 @@ class SampleStore:
         return directory
 
     def install(self, sample: Sample) -> None:
-        """换样: 新采样成为当前采样; 旧采样退役, 引用归零后删除。"""
+        """换样: 新采样立即成为当前采样; 旧采样退役, 引用归零后后台回收。"""
         sample.save()
         with self._lock:
             old = self._current
             self._current = sample
             sample.refs += 1  # 创建者持有的一份引用, 由创建端点 release
+            stale = None
             if old is not None:
                 old.retired = True
                 if old.refs == 0:
-                    self._delete(old)
+                    stale = old
+        if stale is not None:
+            self._reap(stale)
 
     def acquire_current(self) -> Sample | None:
         with self._lock:
@@ -147,12 +170,38 @@ class SampleStore:
     def release(self, sample: Sample) -> None:
         with self._lock:
             sample.refs -= 1
-            if sample.retired and sample.refs <= 0:
-                self._delete(sample)
+            stale = sample if (sample.retired and sample.refs <= 0) else None
+        if stale is not None:
+            self._reap(stale)
 
     def abandon(self, directory: Path) -> None:
         """采样失败时清理半成品目录。"""
         shutil.rmtree(directory, ignore_errors=True)
 
+    def close(self) -> None:
+        """进程退出前结束当前采样常驻的 addr2line; 材料保留, 重启后仍可复查。"""
+        self._reap_queue.put(None)
+        self._reaper.join(timeout=5.0)
+        with self._lock:
+            cur = self._current
+        if cur is not None and cur.symbolizer is not None:
+            cur.symbolizer.close()
+
+    def _reap(self, sample: Sample) -> None:
+        self._reap_queue.put(sample)
+
+    def _reap_loop(self) -> None:
+        while True:
+            sample = self._reap_queue.get()
+            if sample is None:
+                return
+            try:
+                self._delete(sample)
+            except Exception:  # noqa: BLE001 - 回收失败不应拖垮后台线程
+                logger.exception("failed to reap sample %s", sample.id)
+
     def _delete(self, sample: Sample) -> None:
+        # 引用已归零: 不会再有新请求使用它, 先结束它专属的 addr2line 进程, 再删材料。
+        if sample.symbolizer is not None:
+            sample.symbolizer.close()
         shutil.rmtree(sample.directory, ignore_errors=True)

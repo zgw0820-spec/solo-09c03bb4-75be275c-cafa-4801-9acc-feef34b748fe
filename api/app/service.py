@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
-from time import time_ns
+from time import monotonic, time_ns
 
 from . import procfs
 from .elfutil import addr_to_vaddr, inspect_elf
 from .procfs import SamplingError
 from .store import Sample, SampleStore
-from .symbolize import symbolize
+from .symbolize import RESOLVE_TIMEOUT_S
 
 
 def take_sample(store: SampleStore, pid: int, start_time: int, boot_id: str | None) -> Sample:
@@ -59,7 +59,11 @@ def take_sample(store: SampleStore, pid: int, start_time: int, boot_id: str | No
 
 
 def resolve_addresses(sample: Sample, addresses: list[int]) -> dict:
-    """按采样到的映射换算地址, 逐个解析函数与源码行; 无法解析的单独标明原因。"""
+    """
+    按采样到的映射换算地址, 用本采样常驻的 addr2line 进程逐个解析函数与源码行;
+    无法解析的地址单独标明原因。结果顺序与请求中的地址顺序一致。
+    """
+    deadline = monotonic() + RESOLVE_TIMEOUT_S
     resolved: list[dict] = []
     unresolved: list[dict] = []
     jobs: list[tuple[int, int]] = []  # (运行时地址, ELF 虚拟地址)
@@ -70,7 +74,8 @@ def resolve_addresses(sample: Sample, addresses: list[int]) -> dict:
         else:
             jobs.append((addr, vaddr))
     if jobs:
-        symbols = symbolize(sample.elf_path, [v for _, v in jobs])
+        # 随附地址与按号复查共用同一进程; 同采样的并发批次在此排队, 等候计入时限。
+        symbols = sample.get_symbolizer().symbolize([v for _, v in jobs], deadline)
         for (addr, _vaddr), (func, file, line) in zip(jobs, symbols):
             if file is None:
                 unresolved.append({"address": hex(addr), "reason": "no_debug_line"})

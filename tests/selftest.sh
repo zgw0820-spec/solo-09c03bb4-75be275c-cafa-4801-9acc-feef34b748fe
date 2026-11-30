@@ -4,7 +4,9 @@
 #   1. 编译 patrol v1/v2(PIE + 调试信息)、一个非 PIE 程序;
 #   2. 运行 v1, 然后把发布目录同路径换版成 v2(原子替换);
 #   3. 启动诊断 API, 验证: 换版后仍按运行中的 v1 解析、进程退出后可凭采样号复查、
-#      只留最近一次成功采样、换样时进行中的解析继续用原采样、各类失败路径。
+#      只留最近一次成功采样、换样时进行中的解析继续用原采样、各类失败路径;
+#   4. 每个采样只有一个 addr2line: 同号复查/新地址沿用、并发批次各取各的结果、
+#      换样后新采样立即可用且旧进程在最后一笔结束后回收。
 #
 # 依赖: gcc addr2line curl jq, 以及可 import fastapi/uvicorn/elftools 的 Python。
 # 用法: PYTHON=/path/to/python [PORT=8123] bash tests/selftest.sh
@@ -81,6 +83,23 @@ mkbody() { # pid st bid addrs...
 }
 line_of() { grep -n "$2" "$1" | head -1 | cut -d: -f1; }
 in_range() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+# 本 API 进程名下的 addr2line 子进程(每个采样最多一个)
+a2l_pids() {
+    local p
+    for p in $(pgrep -P "$APIPID" 2>/dev/null || true); do
+        tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'addr2line' && echo "$p"
+    done
+}
+# addr2line 子进程仍活着的才算(已回收则不出现)
+pids_alive() {
+    local p
+    for p in $(a2l_pids); do
+        [ -d "/proc/$p" ] && echo "$p"
+    done
+}
+a2l_count() { a2l_pids | wc -l | tr -d ' '; }
+wait_count() { for _ in $(seq 100); do [ "$(a2l_count)" = "$1" ] && return 0; sleep 0.1; done; return 1; }
+case_addr() { jq -r --arg a "$1" '.resolved[] | select(.address==$a) | .function' <<<"$2"; }
 
 V1_DISK=$(line_of "$WS/patrol/src/patrol_v1.c" 'static void check_disk')
 V2_DISK=$(line_of "$WS/patrol/src/patrol_v2.c" 'static void check_disk')
@@ -120,6 +139,17 @@ R=$(jq -r --arg a "$A_LIBC1" '.unresolved[] | select(.address==$a) | .reason' <<
 check "libc 地址单独标明" "$R" "not_in_main_program_mappings"
 R=$(jq -r '.unresolved[] | select(.address=="0x1") | .reason' <<<"$BODY")
 check "非法地址 0x1 单独标明" "$R" "not_in_main_program_mappings"
+A2L1=$(a2l_pids | head -1)
+[ -n "$A2L1" ] && ok "采样启动 addr2line 进程 $A2L1" || bad "采样未启动 addr2line 进程"
+check "每个采样只保留一个 addr2line" "$(a2l_count)" "1"
+
+# ---------- T1b: 同号复查与新地址沿用同一 addr2line 进程 ----------
+say "T1b 同号复查/新地址沿用已启动的 addr2line"
+post "/v1/samples/$S1/resolve" "$(jq -n -c --arg a "$A_DISK1" --arg b "$A_ONCE1" '{addresses:[$a,$b]}')"
+check "按号复查返回 200" "$CODE" "200"
+check "沿用同一 addr2line 进程" "$(a2l_pids)" "$A2L1"
+R=$(jq -r '.resolved[] | select(.function=="patrol_once") | .file' <<<"$BODY")
+case "$R" in *patrol_v1.c) ok "复查新地址也解析到 v1 源文件";; *) bad "复查新地址解析异常: $R";; esac
 
 # ---------- T2/T3: 进程身份不符 ----------
 say "T2/T3 进程身份不符 -> 采样失败"
@@ -208,20 +238,68 @@ curl -sS -o "$ROOT/bg.out" -w '%{http_code}' -X POST "$API/v1/samples/$S2/resolv
     -H 'Content-Type: application/json' --data-binary @"$ROOT/big.json" > "$ROOT/bg.code" 2>"$ROOT/bg.err" &
 BG=$!
 sleep 0.5   # 等后台解析开始(已持有 S2 引用)
-post /v1/samples "$(mkbody "$PID2" "$ST2" "$BID" "$A_DISK2")"
+OLD_A2L=""
+for _ in $(seq 50); do
+    OLD_A2L=$(pids_alive | head -1)
+    [ -n "$OLD_A2L" ] && break
+    sleep 0.1
+done
+[ -n "$OLD_A2L" ] && ok "后台解析已持有原采样的 addr2line($OLD_A2L)" || bad "后台解析未启动 addr2line"
+START_NS=$(date +%s%N)
+post /v1/samples "$(mkbody "$PID2" "$ST2" "$BID" "$A_DISK2" "$A_NET2")"
+NEW_MS=$(( ($(date +%s%N) - START_NS) / 1000000 ))
 check "换样返回 201" "$CODE" "201"
 S3=$(jq -r '.sample_id' <<<"$BODY")
+[ "$NEW_MS" -lt 1000 ] && ok "新采样无需等旧采样解析完成(${NEW_MS}ms)" \
+    || bad "新采样被旧采样解析拖慢(${NEW_MS}ms)"
+# 换样后每个采样各有一个 addr2line: 旧批次未结束时总数为 2, 旧批次收尾后回到 1。
+MAX_A2L=0
+for _ in $(seq 40); do
+    N=$(a2l_count); [ "$N" -gt "$MAX_A2L" ] && MAX_A2L=$N
+    [ -f "$ROOT/bg.code" ] && break
+    sleep 0.05
+done
+[ "$MAX_A2L" -le 2 ] && ok "每个采样最多一个 addr2line(换样交错时最多两个)" \
+    || bad "addr2line 进程数超出采样数: $MAX_A2L"
+if [ ! -f "$ROOT/bg.code" ]; then
+    ok "换样时旧批次仍在解析, 继续使用原采样"
+else
+    ok "旧批次在换样前已结束(结果同样校验)"
+fi
 wait "$BG"
 check "后台大解析完成返回 200(继续用原采样)" "$(cat "$ROOT/bg.code")" "200"
 jq -e '.resolved[0].file | test("patrol_v2.c$")' < "$ROOT/bg.out" >/dev/null \
     && ok "后台解析结果来自原采样 S2" || bad "后台解析结果异常: $(head -c 200 "$ROOT/bg.out")"
+for _ in $(seq 50); do [ -d "/proc/$OLD_A2L" ] || break; sleep 0.1; done
+[ -d "/proc/$OLD_A2L" ] && bad "旧采样最后一笔结束后旧 addr2line 未回收" \
+    || ok "旧采样最后一笔结束后回收其 addr2line"
 post "/v1/samples/$S2/resolve" "$(jq -n -c --arg a "$A_DISK2" '{addresses:[$a]}')"
 check "换样后旧采样号 -> 404" "$CODE" "404"
 get /v1/samples/current
 check "current == S3" "$(jq -r .sample_id <<<"$BODY")" "$S3"
 [ -d "$ROOT/samples/$S2" ] && bad "S2 目录未在引用归零后清理" || ok "S2 目录已在引用归零后清理"
 
-# ---------- T13: API 重启后凭采样号复查(采样持久化) ----------
+# ---------- T12b: 同号并发各自取结果 ----------
+say "T12b 同号并发各自取结果"
+post "/v1/samples/$S3/resolve" "$(jq -n -c --arg a "$A_DISK2" '{addresses:[$a]}')"
+check "S3 初次复查返回 200" "$CODE" "200"
+S3_A2L=$(a2l_pids | head -1)
+CONC_PIDS=()
+for n in 5 1 9; do
+    jq -n -c --arg a "$A_DISK2" --argjson n "$n" '{addresses:([range($n)] | map($a))}' > "$ROOT/conc$n.json"
+    curl -sS -o "$ROOT/conc$n.out" -w '%{http_code}' -X POST "$API/v1/samples/$S3/resolve" \
+        -H 'Content-Type: application/json' --data-binary @"$ROOT/conc$n.json" > "$ROOT/conc$n.code" 2>/dev/null &
+    CONC_PIDS+=($!)
+done
+wait "${CONC_PIDS[@]}"
+C5=$(cat "$ROOT/conc5.code"); C1=$(cat "$ROOT/conc1.code"); C9=$(cat "$ROOT/conc9.code")
+check "并发 3 批均返回 200" "$C5$C1$C9" "200200200"
+check "并发批次 5 地址结果数" "$(jq '.resolved|length' "$ROOT/conc5.out")" "5"
+check "并发批次 1 地址结果数" "$(jq '.resolved|length' "$ROOT/conc1.out")" "1"
+check "并发批次 9 地址结果数" "$(jq '.resolved|length' "$ROOT/conc9.out")" "9"
+check "并发批次结果均来自本采样(v2)" \
+    "$(jq -r '[.resolved[].file | test("patrol_v2.c$")] | all' "$ROOT/conc5.out")$(jq -r '[.resolved[].file | test("patrol_v2.c$")] | all' "$ROOT/conc9.out")" "truetrue"
+check "并发后仍是同一 addr2line 进程" "$(a2l_pids)" "$S3_A2L"
 say "T13 API 重启后凭采样号复查"
 kill "$APIPID"
 wait "$APIPID" 2>/dev/null || true
